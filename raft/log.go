@@ -18,9 +18,9 @@ import pb "github.com/pingcap-incubator/tinykv/proto/pkg/eraftpb"
 
 // RaftLog manage the log entries, its struct look like:
 //
-//  snapshot/first.....applied....committed....stabled.....last
-//  --------|------------------------------------------------|
-//                            log entries
+//	snapshot/first.....applied....committed....stabled.....last
+//	--------|------------------------------------------------|
+//	                          log entries
 //
 // for simplify the RaftLog implement should manage all log entries
 // that not truncated
@@ -49,51 +49,76 @@ type RaftLog struct {
 	// (Used in 2C)
 	pendingSnapshot *pb.Snapshot
 
-	// Your Data Here (2A).
+	offset uint64
 }
 
-// newLog returns log using the given storage. It recovers the log
-// to the state that it just commits and applies the latest snapshot.
+// newLog loads the un-compacted suffix and the snapshot boundary.
 func newLog(storage Storage) *RaftLog {
-	// Your Code Here (2A).
-	return nil
+	first, err := storage.FirstIndex()
+	if err != nil {
+		panic(err)
+	}
+	last, err := storage.LastIndex()
+	if err != nil {
+		panic(err)
+	}
+	entries, err := storage.Entries(first, last+1)
+	if err != nil {
+		panic(err)
+	}
+	return &RaftLog{storage: storage, entries: entries, offset: first, stabled: last, committed: first - 1, applied: first - 1}
 }
 
-// We need to compact the log entries in some point of time like
-// storage compact stabled log entries prevent the log entries
-// grow unlimitedly in memory
 func (l *RaftLog) maybeCompact() {
-	// Your Code Here (2C).
+	first, err := l.storage.FirstIndex()
+	if err != nil {
+		panic(err)
+	}
+	if first > l.offset {
+		cut := min(first-l.offset, uint64(len(l.entries)))
+		l.entries = append([]pb.Entry(nil), l.entries[cut:]...)
+		l.offset = first
+	}
 }
 
-// allEntries return all the entries not compacted.
-// note, exclude any dummy entries from the return value.
-// note, this is one of the test stub functions you need to implement.
-func (l *RaftLog) allEntries() []pb.Entry {
-	// Your Code Here (2A).
-	return nil
-}
-
-// unstableEntries return all the unstable entries
+func (l *RaftLog) allEntries() []pb.Entry { return l.entries }
 func (l *RaftLog) unstableEntries() []pb.Entry {
-	// Your Code Here (2A).
-	return nil
+	start := max(l.stabled+1, l.offset)
+	if start > l.LastIndex() {
+		return []pb.Entry{}
+	}
+	return l.entries[start-l.offset:]
 }
-
-// nextEnts returns all the committed but not applied entries
-func (l *RaftLog) nextEnts() (ents []pb.Entry) {
-	// Your Code Here (2A).
-	return nil
+func (l *RaftLog) nextEnts() []pb.Entry {
+	start := max(l.applied+1, l.offset)
+	if start > l.committed {
+		return nil
+	}
+	return l.entries[start-l.offset : l.committed+1-l.offset]
 }
-
-// LastIndex return the last index of the log entries
-func (l *RaftLog) LastIndex() uint64 {
-	// Your Code Here (2A).
-	return 0
-}
-
-// Term return the term of the entry in the given index
+func (l *RaftLog) LastIndex() uint64 { return l.offset + uint64(len(l.entries)) - 1 }
 func (l *RaftLog) Term(i uint64) (uint64, error) {
-	// Your Code Here (2A).
-	return 0, nil
+	if i >= l.offset && i <= l.LastIndex() {
+		return l.entries[i-l.offset].Term, nil
+	}
+	if !IsEmptySnap(l.pendingSnapshot) && i == l.pendingSnapshot.Metadata.Index {
+		return l.pendingSnapshot.Metadata.Term, nil
+	}
+	if i >= l.offset {
+		return 0, ErrUnavailable
+	}
+	return l.storage.Term(i)
+}
+
+// appendEntries truncates only the conflicting, uncommitted suffix.
+func (l *RaftLog) appendEntries(entries ...pb.Entry) {
+	if len(entries) == 0 {
+		return
+	}
+	index := entries[0].Index
+	if index <= l.committed {
+		panic("overwriting committed raft log")
+	}
+	l.entries = append(l.entries[:index-l.offset], entries...)
+	l.stabled = min(l.stabled, index-1)
 }
