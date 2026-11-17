@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/pingcap-incubator/tinykv/kv/storage"
+	"github.com/pingcap-incubator/tinykv/kv/storage/raft_storage"
 	"github.com/pingcap-incubator/tinykv/proto/pkg/kvrpcpb"
 )
 
@@ -12,13 +13,21 @@ func (server *Server) RawGet(_ context.Context, req *kvrpcpb.RawGetRequest) (*kv
 	resp := &kvrpcpb.RawGetResponse{}
 	reader, err := server.storage.Reader(req.Context)
 	if err != nil {
-		resp.Error = err.Error()
+		if regionErr, ok := err.(*raft_storage.RegionError); ok {
+			resp.RegionError = regionErr.RequestErr
+		} else {
+			resp.Error = err.Error()
+		}
 		return resp, nil
 	}
 	defer reader.Close()
 	value, err := reader.GetCF(req.Cf, req.Key)
 	if err != nil {
-		resp.Error = err.Error()
+		if regionErr, ok := err.(*raft_storage.RegionError); ok {
+			resp.RegionError = regionErr.RequestErr
+		} else {
+			resp.Error = err.Error()
+		}
 		return resp, nil
 	}
 	resp.Value = value
@@ -33,7 +42,11 @@ func (server *Server) RawPut(_ context.Context, req *kvrpcpb.RawPutRequest) (*kv
 		Cf: req.Cf, Key: req.Key, Value: req.Value,
 	}}})
 	if err != nil {
-		resp.Error = err.Error()
+		if regionErr, ok := err.(*raft_storage.RegionError); ok {
+			resp.RegionError = regionErr.RequestErr
+		} else {
+			resp.Error = err.Error()
+		}
 	}
 	return resp, nil
 }
@@ -45,7 +58,11 @@ func (server *Server) RawDelete(_ context.Context, req *kvrpcpb.RawDeleteRequest
 		Cf: req.Cf, Key: req.Key,
 	}}})
 	if err != nil {
-		resp.Error = err.Error()
+		if regionErr, ok := err.(*raft_storage.RegionError); ok {
+			resp.RegionError = regionErr.RequestErr
+		} else {
+			resp.Error = err.Error()
+		}
 	}
 	return resp, nil
 }
@@ -55,7 +72,11 @@ func (server *Server) RawScan(_ context.Context, req *kvrpcpb.RawScanRequest) (*
 	resp := &kvrpcpb.RawScanResponse{}
 	reader, err := server.storage.Reader(req.Context)
 	if err != nil {
-		resp.Error = err.Error()
+		if regionErr, ok := err.(*raft_storage.RegionError); ok {
+			resp.RegionError = regionErr.RequestErr
+		} else {
+			resp.Error = err.Error()
+		}
 		return resp, nil
 	}
 	defer reader.Close()
@@ -65,7 +86,11 @@ func (server *Server) RawScan(_ context.Context, req *kvrpcpb.RawScanRequest) (*
 		item := iter.Item()
 		value, err := item.ValueCopy(nil)
 		if err != nil {
-			resp.Error = err.Error()
+			if regionErr, ok := err.(*raft_storage.RegionError); ok {
+				resp.RegionError = regionErr.RequestErr
+			} else {
+				resp.Error = err.Error()
+			}
 			resp.Kvs = nil
 			return resp, nil
 		}

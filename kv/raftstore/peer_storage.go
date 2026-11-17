@@ -307,7 +307,20 @@ func ClearMeta(engines *engine_util.Engines, kvWB, raftWB *engine_util.WriteBatc
 // Append the given entries to the raft log and update ps.raftState also delete log entries that will
 // never be committed
 func (ps *PeerStorage) Append(entries []eraftpb.Entry, raftWB *engine_util.WriteBatch) error {
-	// Your Code Here (2B).
+	if len(entries) == 0 {
+		return nil
+	}
+	for i := range entries {
+		if err := raftWB.SetMeta(meta.RaftLogKey(ps.region.Id, entries[i].Index), &entries[i]); err != nil {
+			return err
+		}
+	}
+	last := entries[len(entries)-1]
+	for index := last.Index + 1; index <= ps.raftState.LastIndex; index++ {
+		raftWB.DeleteMeta(meta.RaftLogKey(ps.region.Id, index))
+	}
+	ps.raftState.LastIndex = last.Index
+	ps.raftState.LastTerm = last.Term
 	return nil
 }
 
@@ -322,16 +335,65 @@ func (ps *PeerStorage) ApplySnapshot(snapshot *eraftpb.Snapshot, kvWB *engine_ut
 	// Hint: things need to do here including: update peer storage state like raftState and applyState, etc,
 	// and send RegionTaskApply task to region worker through ps.regionSched, also remember call ps.clearMeta
 	// and ps.clearExtraData to delete stale data
-	// Your Code Here (2C).
-	return nil, nil
+	if snapData.Region == nil || snapData.Region.Id != ps.region.Id {
+		return nil, errors.New("snapshot region mismatch")
+	}
+	previous := ps.region
+	if err := ps.clearMeta(kvWB, raftWB); err != nil {
+		return nil, err
+	}
+	ps.clearExtraData(snapData.Region)
+	ps.snapState.StateType = snap.SnapState_Applying
+	done := make(chan bool, 1)
+	ps.regionSched <- &runner.RegionTaskApply{RegionId: ps.region.Id, Notifier: done, SnapMeta: snapshot.Metadata, StartKey: snapData.Region.StartKey, EndKey: snapData.Region.EndKey}
+	if !<-done {
+		return nil, errors.New("failed to apply snapshot")
+	}
+	ps.snapState.StateType = snap.SnapState_Relax
+	index, term := snapshot.Metadata.Index, snapshot.Metadata.Term
+	ps.raftState.LastIndex = index
+	ps.raftState.LastTerm = term
+	ps.raftState.HardState.Commit = index
+	ps.applyState = &rspb.RaftApplyState{AppliedIndex: index, TruncatedState: &rspb.RaftTruncatedState{Index: index, Term: term}}
+	ps.region = snapData.Region
+	meta.WriteRegionState(kvWB, ps.region, rspb.PeerState_Normal)
+	if err := kvWB.SetMeta(meta.ApplyStateKey(ps.region.Id), ps.applyState); err != nil {
+		return nil, err
+	}
+	return &ApplySnapResult{PrevRegion: previous, Region: ps.region}, nil
 }
 
 // Save memory states to disk.
 // Do not modify ready in this function, this is a requirement to advance the ready object properly later.
 func (ps *PeerStorage) SaveReadyState(ready *raft.Ready) (*ApplySnapResult, error) {
 	// Hint: you may call `Append()` and `ApplySnapshot()` in this function
-	// Your Code Here (2B/2C).
-	return nil, nil
+	kvWB, raftWB := new(engine_util.WriteBatch), new(engine_util.WriteBatch)
+	var result *ApplySnapResult
+	var err error
+	if !raft.IsEmptySnap(&ready.Snapshot) {
+		result, err = ps.ApplySnapshot(&ready.Snapshot, kvWB, raftWB)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err = ps.Append(ready.Entries, raftWB); err != nil {
+		return nil, err
+	}
+	if !raft.IsEmptyHardState(ready.HardState) {
+		hard := ready.HardState
+		ps.raftState.HardState = &hard
+	}
+	if err = raftWB.SetMeta(meta.RaftStateKey(ps.region.Id), ps.raftState); err != nil {
+		return nil, err
+	}
+	// State-machine metadata precedes Raft metadata when installing a snapshot.
+	if err = kvWB.WriteToDB(ps.Engines.Kv); err != nil {
+		return nil, err
+	}
+	if err = raftWB.WriteToDB(ps.Engines.Raft); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (ps *PeerStorage) ClearData() {

@@ -4,12 +4,17 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/Connor1996/badger"
 	"github.com/Connor1996/badger/y"
+	"github.com/golang/protobuf/proto"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/message"
+	"github.com/pingcap-incubator/tinykv/kv/raftstore/meta"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/runner"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/snap"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/util"
+	"github.com/pingcap-incubator/tinykv/kv/util/engine_util"
 	"github.com/pingcap-incubator/tinykv/log"
+	"github.com/pingcap-incubator/tinykv/proto/pkg/eraftpb"
 	"github.com/pingcap-incubator/tinykv/proto/pkg/metapb"
 	"github.com/pingcap-incubator/tinykv/proto/pkg/raft_cmdpb"
 	rspb "github.com/pingcap-incubator/tinykv/proto/pkg/raft_serverpb"
@@ -42,7 +47,34 @@ func (d *peerMsgHandler) HandleRaftReady() {
 	if d.stopped {
 		return
 	}
-	// Your Code Here (2B).
+	if !d.RaftGroup.HasReady() {
+		return
+	}
+	rd := d.RaftGroup.Ready()
+	result, err := d.peerStorage.SaveReadyState(&rd)
+	if err != nil {
+		panic(err)
+	}
+	if result != nil {
+		storeMeta := d.ctx.storeMeta
+		storeMeta.Lock()
+		storeMeta.regionRanges.Delete(&regionItem{region: result.PrevRegion})
+		storeMeta.regionRanges.ReplaceOrInsert(&regionItem{region: result.Region})
+		storeMeta.setRegion(result.Region, d.peer)
+		storeMeta.Unlock()
+		for len(d.proposals) > 0 && d.proposals[0].index <= rd.Snapshot.Metadata.Index {
+			NotifyStaleReq(d.Term(), d.proposals[0].cb)
+			d.proposals = d.proposals[1:]
+		}
+	}
+	d.Send(d.ctx.trans, rd.Messages)
+	for _, entry := range rd.CommittedEntries {
+		if entry.Index <= d.peerStorage.AppliedIndex() {
+			continue
+		}
+		d.applyCommittedEntry(entry)
+	}
+	d.RaftGroup.Advance(rd)
 }
 
 func (d *peerMsgHandler) HandleMsg(msg message.Msg) {
@@ -113,7 +145,23 @@ func (d *peerMsgHandler) proposeRaftCommand(msg *raft_cmdpb.RaftCmdRequest, cb *
 		cb.Done(ErrResp(err))
 		return
 	}
-	// Your Code Here (2B).
+	if msg.AdminRequest != nil && msg.AdminRequest.CmdType != raft_cmdpb.AdminCmdType_CompactLog {
+		cb.Done(ErrResp(errors.New("unsupported admin command")))
+		return
+	}
+	data, err := msg.Marshal()
+	if err != nil {
+		cb.Done(ErrResp(err))
+		return
+	}
+	index := d.nextProposalIndex()
+	if err = d.RaftGroup.Propose(data); err != nil {
+		cb.Done(ErrResp(err))
+		return
+	}
+	if cb != nil {
+		d.proposals = append(d.proposals, &proposal{index: index, term: d.Term(), cb: cb})
+	}
 }
 
 func (d *peerMsgHandler) onTick() {
@@ -223,9 +271,9 @@ func (d *peerMsgHandler) validateRaftMessage(msg *rspb.RaftMessage) bool {
 	return true
 }
 
-/// Checks if the message is sent to the correct peer.
-///
-/// Returns true means that the message can be dropped silently.
+// / Checks if the message is sent to the correct peer.
+// /
+// / Returns true means that the message can be dropped silently.
 func (d *peerMsgHandler) checkMessage(msg *rspb.RaftMessage) bool {
 	fromEpoch := msg.GetRegionEpoch()
 	isVoteMsg := util.IsVoteMessage(msg.Message)
@@ -570,4 +618,116 @@ func newCompactLogRequest(regionID uint64, peer *metapb.Peer, compactIndex, comp
 		},
 	}
 	return req
+}
+
+// applyCommittedEntry applies the command and its applied index atomically before acknowledging it.
+func (d *peerMsgHandler) applyCommittedEntry(entry eraftpb.Entry) {
+	var cb *message.Callback
+	for len(d.proposals) > 0 && d.proposals[0].index <= entry.Index {
+		p := d.proposals[0]
+		d.proposals = d.proposals[1:]
+		if p.index == entry.Index && p.term == entry.Term {
+			cb = p.cb
+		} else {
+			NotifyStaleReq(d.Term(), p.cb)
+		}
+	}
+	response := newCmdResp()
+	BindRespTerm(response, d.Term())
+	state := proto.Clone(d.peerStorage.applyState).(*rspb.RaftApplyState)
+	state.AppliedIndex = entry.Index
+	compactIndex := uint64(0)
+	var cmd raft_cmdpb.RaftCmdRequest
+	if len(entry.Data) > 0 {
+		if err := cmd.Unmarshal(entry.Data); err != nil {
+			panic(err)
+		}
+		if err := util.CheckRegionEpoch(&cmd, d.Region(), true); err != nil {
+			BindRespError(response, err)
+		}
+		if response.Header.Error == nil {
+			for _, request := range cmd.Requests {
+				var key []byte
+				switch request.CmdType {
+				case raft_cmdpb.CmdType_Get:
+					key = request.Get.Key
+				case raft_cmdpb.CmdType_Put:
+					key = request.Put.Key
+				case raft_cmdpb.CmdType_Delete:
+					key = request.Delete.Key
+				case raft_cmdpb.CmdType_Snap:
+					continue
+				default:
+					BindRespError(response, errors.New("unsupported KV command"))
+					continue
+				}
+				if err := util.CheckKeyInRegion(key, d.Region()); err != nil {
+					BindRespError(response, err)
+					break
+				}
+			}
+		}
+	}
+	err := d.ctx.engine.Kv.Update(func(txn *badger.Txn) error {
+		if len(entry.Data) > 0 && response.Header.Error == nil {
+			if admin := cmd.AdminRequest; admin != nil {
+				if admin.CmdType == raft_cmdpb.AdminCmdType_CompactLog {
+					compact := admin.CompactLog
+					if compact.CompactIndex > state.TruncatedState.Index && compact.CompactIndex < entry.Index {
+						state.TruncatedState = &rspb.RaftTruncatedState{Index: compact.CompactIndex, Term: compact.CompactTerm}
+						compactIndex = compact.CompactIndex
+					}
+					response.AdminResponse = &raft_cmdpb.AdminResponse{CmdType: admin.CmdType, CompactLog: &raft_cmdpb.CompactLogResponse{}}
+				}
+			} else {
+				for _, request := range cmd.Requests {
+					resp := &raft_cmdpb.Response{CmdType: request.CmdType}
+					switch request.CmdType {
+					case raft_cmdpb.CmdType_Get:
+						value, err := engine_util.GetCFFromTxn(txn, request.Get.Cf, request.Get.Key)
+						if err != nil && err != badger.ErrKeyNotFound {
+							return err
+						}
+						resp.Get = &raft_cmdpb.GetResponse{Value: value}
+					case raft_cmdpb.CmdType_Put:
+						if err := txn.Set(engine_util.KeyWithCF(request.Put.Cf, request.Put.Key), request.Put.Value); err != nil {
+							return err
+						}
+						resp.Put = &raft_cmdpb.PutResponse{}
+					case raft_cmdpb.CmdType_Delete:
+						if err := txn.Delete(engine_util.KeyWithCF(request.Delete.Cf, request.Delete.Key)); err != nil {
+							return err
+						}
+						resp.Delete = &raft_cmdpb.DeleteResponse{}
+					case raft_cmdpb.CmdType_Snap:
+						resp.Snap = &raft_cmdpb.SnapResponse{Region: proto.Clone(d.Region()).(*metapb.Region)}
+					}
+					response.Responses = append(response.Responses, resp)
+				}
+			}
+		}
+		data, err := state.Marshal()
+		if err != nil {
+			return err
+		}
+		return txn.Set(meta.ApplyStateKey(d.regionId), data)
+	})
+	if err != nil {
+		panic(err)
+	}
+	d.peerStorage.applyState = state
+	if compactIndex > 0 {
+		d.ScheduleCompactLog(compactIndex)
+	}
+	if cb != nil {
+		if response.Header.Error == nil {
+			for _, resp := range response.Responses {
+				if resp.CmdType == raft_cmdpb.CmdType_Snap {
+					cb.Txn = d.ctx.engine.Kv.NewTransaction(false)
+					break
+				}
+			}
+		}
+		cb.Done(response)
+	}
 }
