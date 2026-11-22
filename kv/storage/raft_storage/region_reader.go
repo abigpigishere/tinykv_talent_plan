@@ -1,6 +1,7 @@
 package raft_storage
 
 import (
+	"bytes"
 	"github.com/Connor1996/badger"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/util"
 	"github.com/pingcap-incubator/tinykv/kv/util/engine_util"
@@ -79,12 +80,13 @@ func (it *RegionIterator) Next() {
 }
 
 func (it *RegionIterator) Seek(key []byte) {
-	if err := util.CheckKeyInRegion(key, it.region); err != nil {
-		panic(err)
+	// Internal scans may start before this Region, including at an empty key.
+	if bytes.Compare(key, it.region.StartKey) < 0 {
+		key = it.region.StartKey
 	}
 	it.iter.Seek(key)
 }
 
 func (it *RegionIterator) Rewind() {
-	it.iter.Rewind()
+	it.Seek(it.region.StartKey)
 }
