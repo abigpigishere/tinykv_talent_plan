@@ -118,6 +118,7 @@ func (rn *RawNode) ProposeConfChange(cc pb.ConfChange) error {
 
 // ApplyConfChange applies a config change to the local node.
 func (rn *RawNode) ApplyConfChange(cc pb.ConfChange) *pb.ConfState {
+	rn.Raft.PendingConfIndex = 0
 	if cc.NodeId == None {
 		return &pb.ConfState{Nodes: nodes(rn.Raft)}
 	}
@@ -193,7 +194,11 @@ func (rn *RawNode) Advance(rd Ready) {
 	if len(rd.CommittedEntries) > 0 {
 		l.applied = rd.CommittedEntries[len(rd.CommittedEntries)-1].Index
 	}
-	rn.Raft.msgs = nil
+	// Applying a configuration can enqueue messages after Ready was obtained.
+	rn.Raft.msgs = rn.Raft.msgs[len(rd.Messages):]
+	if len(rn.Raft.msgs) == 0 {
+		rn.Raft.msgs = nil
+	}
 	l.maybeCompact()
 }
 

@@ -342,7 +342,9 @@ func (ps *PeerStorage) ApplySnapshot(snapshot *eraftpb.Snapshot, kvWB *engine_ut
 	if err := ps.clearMeta(kvWB, raftWB); err != nil {
 		return nil, err
 	}
-	ps.clearExtraData(snapData.Region)
+	if ps.isInitialized() {
+		ps.clearExtraData(snapData.Region)
+	}
 	ps.snapState.StateType = snap.SnapState_Applying
 	done := make(chan bool, 1)
 	ps.regionSched <- &runner.RegionTaskApply{RegionId: ps.region.Id, Notifier: done, SnapMeta: snapshot.Metadata, StartKey: snapData.Region.StartKey, EndKey: snapData.Region.EndKey}

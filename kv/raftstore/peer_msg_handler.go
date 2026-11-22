@@ -58,7 +58,9 @@ func (d *peerMsgHandler) HandleRaftReady() {
 	if result != nil {
 		storeMeta := d.ctx.storeMeta
 		storeMeta.Lock()
-		storeMeta.regionRanges.Delete(&regionItem{region: result.PrevRegion})
+		if len(result.PrevRegion.Peers) > 0 {
+			storeMeta.regionRanges.Delete(&regionItem{region: result.PrevRegion})
+		}
 		storeMeta.regionRanges.ReplaceOrInsert(&regionItem{region: result.Region})
 		storeMeta.setRegion(result.Region, d.peer)
 		storeMeta.Unlock()
@@ -73,6 +75,9 @@ func (d *peerMsgHandler) HandleRaftReady() {
 			continue
 		}
 		d.applyCommittedEntry(entry)
+		if d.stopped {
+			return
+		}
 	}
 	d.RaftGroup.Advance(rd)
 }
@@ -145,17 +150,35 @@ func (d *peerMsgHandler) proposeRaftCommand(msg *raft_cmdpb.RaftCmdRequest, cb *
 		cb.Done(ErrResp(err))
 		return
 	}
-	if msg.AdminRequest != nil && msg.AdminRequest.CmdType != raft_cmdpb.AdminCmdType_CompactLog {
-		cb.Done(ErrResp(errors.New("unsupported admin command")))
-		return
+	if admin := msg.AdminRequest; admin != nil {
+		switch admin.CmdType {
+		case raft_cmdpb.AdminCmdType_TransferLeader:
+			d.RaftGroup.TransferLeader(admin.TransferLeader.Peer.Id)
+			response := newCmdResp()
+			BindRespTerm(response, d.Term())
+			response.AdminResponse = &raft_cmdpb.AdminResponse{CmdType: admin.CmdType, TransferLeader: &raft_cmdpb.TransferLeaderResponse{}}
+			cb.Done(response)
+			return
+		case raft_cmdpb.AdminCmdType_CompactLog, raft_cmdpb.AdminCmdType_ChangePeer, raft_cmdpb.AdminCmdType_Split:
+		default:
+			cb.Done(ErrResp(errors.New("unsupported admin command")))
+			return
+		}
 	}
+
 	data, err := msg.Marshal()
 	if err != nil {
 		cb.Done(ErrResp(err))
 		return
 	}
 	index := d.nextProposalIndex()
-	if err = d.RaftGroup.Propose(data); err != nil {
+	if admin := msg.AdminRequest; admin != nil && admin.CmdType == raft_cmdpb.AdminCmdType_ChangePeer {
+		change := admin.ChangePeer
+		err = d.RaftGroup.ProposeConfChange(eraftpb.ConfChange{ChangeType: change.ChangeType, NodeId: change.Peer.Id, Context: data})
+	} else {
+		err = d.RaftGroup.Propose(data)
+	}
+	if err != nil {
 		cb.Done(ErrResp(err))
 		return
 	}
@@ -620,7 +643,7 @@ func newCompactLogRequest(regionID uint64, peer *metapb.Peer, compactIndex, comp
 	return req
 }
 
-// applyCommittedEntry applies the command and its applied index atomically before acknowledging it.
+// applyCommittedEntry applies state-machine changes and the applied index atomically.
 func (d *peerMsgHandler) applyCommittedEntry(entry eraftpb.Entry) {
 	var cb *message.Callback
 	for len(d.proposals) > 0 && d.proposals[0].index <= entry.Index {
@@ -636,10 +659,18 @@ func (d *peerMsgHandler) applyCommittedEntry(entry eraftpb.Entry) {
 	BindRespTerm(response, d.Term())
 	state := proto.Clone(d.peerStorage.applyState).(*rspb.RaftApplyState)
 	state.AppliedIndex = entry.Index
-	compactIndex := uint64(0)
 	var cmd raft_cmdpb.RaftCmdRequest
-	if len(entry.Data) > 0 {
-		if err := cmd.Unmarshal(entry.Data); err != nil {
+	var change eraftpb.ConfChange
+	commandData := entry.Data
+	isConfChange := entry.EntryType == eraftpb.EntryType_EntryConfChange
+	if isConfChange {
+		if err := change.Unmarshal(entry.Data); err != nil {
+			panic(err)
+		}
+		commandData = change.Context
+	}
+	if len(commandData) > 0 {
+		if err := cmd.Unmarshal(commandData); err != nil {
 			panic(err)
 		}
 		if err := util.CheckRegionEpoch(&cmd, d.Region(), true); err != nil {
@@ -668,16 +699,53 @@ func (d *peerMsgHandler) applyCommittedEntry(entry eraftpb.Entry) {
 			}
 		}
 	}
+	var updatedRegion, splitRegion *metapb.Region
+	if response.Header.Error == nil && cmd.AdminRequest != nil {
+		var err error
+		updatedRegion, splitRegion, err = d.prepareRegionChange(cmd.AdminRequest)
+		if err != nil {
+			BindRespError(response, err)
+		}
+	}
+	compactIndex := uint64(0)
 	err := d.ctx.engine.Kv.Update(func(txn *badger.Txn) error {
-		if len(entry.Data) > 0 && response.Header.Error == nil {
+		if len(commandData) > 0 && response.Header.Error == nil {
 			if admin := cmd.AdminRequest; admin != nil {
-				if admin.CmdType == raft_cmdpb.AdminCmdType_CompactLog {
+				response.AdminResponse = &raft_cmdpb.AdminResponse{CmdType: admin.CmdType}
+				switch admin.CmdType {
+				case raft_cmdpb.AdminCmdType_CompactLog:
 					compact := admin.CompactLog
 					if compact.CompactIndex > state.TruncatedState.Index && compact.CompactIndex < entry.Index {
 						state.TruncatedState = &rspb.RaftTruncatedState{Index: compact.CompactIndex, Term: compact.CompactTerm}
 						compactIndex = compact.CompactIndex
 					}
-					response.AdminResponse = &raft_cmdpb.AdminResponse{CmdType: admin.CmdType, CompactLog: &raft_cmdpb.CompactLogResponse{}}
+					response.AdminResponse.CompactLog = &raft_cmdpb.CompactLogResponse{}
+				case raft_cmdpb.AdminCmdType_ChangePeer:
+					response.AdminResponse.ChangePeer = &raft_cmdpb.ChangePeerResponse{Region: updatedRegion}
+				case raft_cmdpb.AdminCmdType_Split:
+					response.AdminResponse.Split = &raft_cmdpb.SplitResponse{Regions: []*metapb.Region{updatedRegion, splitRegion}}
+				}
+				for _, region := range []*metapb.Region{updatedRegion, splitRegion} {
+					if region == nil {
+						continue
+					}
+					data, err := (&rspb.RegionLocalState{Region: region, State: rspb.PeerState_Normal}).Marshal()
+					if err != nil {
+						return err
+					}
+					if err = txn.Set(meta.RegionStateKey(region.Id), data); err != nil {
+						return err
+					}
+				}
+				if splitRegion != nil {
+					initial := &rspb.RaftApplyState{AppliedIndex: meta.RaftInitLogIndex, TruncatedState: &rspb.RaftTruncatedState{Index: meta.RaftInitLogIndex, Term: meta.RaftInitLogTerm}}
+					data, err := initial.Marshal()
+					if err != nil {
+						return err
+					}
+					if err = txn.Set(meta.ApplyStateKey(splitRegion.Id), data); err != nil {
+						return err
+					}
 				}
 			} else {
 				for _, request := range cmd.Requests {
@@ -716,6 +784,25 @@ func (d *peerMsgHandler) applyCommittedEntry(entry eraftpb.Entry) {
 		panic(err)
 	}
 	d.peerStorage.applyState = state
+	if response.Header.Error == nil {
+		for _, request := range cmd.Requests {
+			if request.Put != nil {
+				d.SizeDiffHint += uint64(len(request.Put.Key) + len(request.Put.Value))
+			}
+			if request.Delete != nil {
+				d.SizeDiffHint += uint64(len(request.Delete.Key))
+			}
+		}
+		if updatedRegion != nil {
+			d.installRegionChange(updatedRegion, splitRegion)
+		}
+	}
+	if isConfChange {
+		if response.Header.Error != nil {
+			change.NodeId = 0
+		}
+		d.RaftGroup.ApplyConfChange(change)
+	}
 	if compactIndex > 0 {
 		d.ScheduleCompactLog(compactIndex)
 	}
@@ -729,5 +816,132 @@ func (d *peerMsgHandler) applyCommittedEntry(entry eraftpb.Entry) {
 			}
 		}
 		cb.Done(response)
+	}
+	if isConfChange && response.Header.Error == nil && util.FindPeer(d.Region(), d.storeID()) == nil {
+		d.destroyPeer()
+		return
+	}
+	if updatedRegion != nil && d.IsLeader() {
+		d.HeartbeatScheduler(d.ctx.schedulerTaskSender)
+	}
+}
+
+// prepareRegionChange validates an admin command before changing durable metadata.
+func (d *peerMsgHandler) prepareRegionChange(admin *raft_cmdpb.AdminRequest) (*metapb.Region, *metapb.Region, error) {
+	switch admin.CmdType {
+	case raft_cmdpb.AdminCmdType_ChangePeer:
+		request := admin.ChangePeer
+		region := proto.Clone(d.Region()).(*metapb.Region)
+		existing := util.FindPeer(region, request.Peer.StoreId)
+		switch request.ChangeType {
+		case eraftpb.ConfChangeType_AddNode:
+			if existing != nil {
+				if existing.Id != request.Peer.Id {
+					return nil, nil, errors.New("store already has another peer")
+				}
+				return region, nil, nil
+			}
+			region.Peers = append(region.Peers, proto.Clone(request.Peer).(*metapb.Peer))
+		case eraftpb.ConfChangeType_RemoveNode:
+			if existing == nil || existing.Id != request.Peer.Id {
+				return region, nil, nil
+			}
+			peers := make([]*metapb.Peer, 0, len(region.Peers)-1)
+			for _, p := range region.Peers {
+				if p.Id != request.Peer.Id {
+					peers = append(peers, p)
+				}
+			}
+			region.Peers = peers
+		default:
+			return nil, nil, errors.New("unsupported configuration change")
+		}
+		region.RegionEpoch.ConfVer++
+		return region, nil, nil
+	case raft_cmdpb.AdminCmdType_Split:
+		request := admin.Split
+		if err := util.CheckKeyInRegionExclusive(request.SplitKey, d.Region()); err != nil {
+			return nil, nil, err
+		}
+		if request.NewRegionId == 0 || request.NewRegionId == d.regionId || len(request.NewPeerIds) != len(d.Region().Peers) {
+			return nil, nil, errors.New("invalid split region or peer IDs")
+		}
+		left := proto.Clone(d.Region()).(*metapb.Region)
+		right := proto.Clone(d.Region()).(*metapb.Region)
+		left.EndKey = append([]byte(nil), request.SplitKey...)
+		right.StartKey = append([]byte(nil), request.SplitKey...)
+		right.Id = request.NewRegionId
+		left.RegionEpoch.Version++
+		right.RegionEpoch.Version++
+		for i := range right.Peers {
+			right.Peers[i].Id = request.NewPeerIds[i]
+		}
+		return left, right, nil
+	}
+	return nil, nil, nil
+}
+
+// installRegionChange publishes metadata only after the state-machine transaction commits.
+func (d *peerMsgHandler) installRegionChange(region, newRegion *metapb.Region) {
+	previous := d.Region()
+	var newPeer *peer
+	if newRegion != nil {
+		var err error
+		newPeer, err = createPeer(d.storeID(), d.ctx.cfg, d.ctx.regionTaskSender, d.ctx.engine, newRegion)
+		if err != nil {
+			panic(err)
+		}
+	}
+	storeMeta := d.ctx.storeMeta
+	storeMeta.Lock()
+	storeMeta.regionRanges.Delete(&regionItem{region: previous})
+	storeMeta.regionRanges.ReplaceOrInsert(&regionItem{region: region})
+	storeMeta.setRegion(region, d.peer)
+	var votes []*rspb.RaftMessage
+	if newRegion != nil {
+		storeMeta.regions[newRegion.Id] = newRegion
+		storeMeta.regionRanges.ReplaceOrInsert(&regionItem{region: newRegion})
+		pending := storeMeta.pendingVotes[:0]
+		for _, vote := range storeMeta.pendingVotes {
+			if vote.RegionId == newRegion.Id {
+				votes = append(votes, vote)
+			} else {
+				pending = append(pending, vote)
+			}
+		}
+		storeMeta.pendingVotes = pending
+		d.ctx.router.register(newPeer)
+	}
+	storeMeta.Unlock()
+	for _, p := range region.Peers {
+		if d.peerCache[p.Id] == nil {
+			d.PeersStartPendingTime[p.Id] = time.Now()
+		}
+		d.insertPeerCache(p)
+	}
+	for id := range d.peerCache {
+		found := false
+		for _, p := range region.Peers {
+			if id == p.Id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			d.removePeerCache(id)
+			delete(d.PeersStartPendingTime, id)
+		}
+	}
+	if newPeer != nil {
+		newPeer.MaybeCampaign(d.IsLeader())
+		_ = d.ctx.router.send(newRegion.Id, message.Msg{Type: message.MsgTypeStart})
+		for _, vote := range votes {
+			_ = d.ctx.router.send(newRegion.Id, message.Msg{Type: message.MsgTypeRaftMessage, Data: vote})
+		}
+		d.SizeDiffHint = 0
+		d.ApproximateSize = nil
+		if newPeer.IsLeader() {
+			newPeer.HeartbeatScheduler(d.ctx.schedulerTaskSender)
+		}
 	}
 }
