@@ -193,7 +193,9 @@ func newRaft(c *Config) *Raft {
 	return r
 }
 func (r *Raft) send(m pb.Message) {
-	m.From = r.id
+	if m.MsgType != pb.MessageType_MsgTransferLeader {
+		m.From = r.id
+	}
 	if m.MsgType != pb.MessageType_MsgPropose {
 		m.Term = r.Term
 	}
@@ -244,6 +246,10 @@ func (r *Raft) sendHeartbeat(to uint64) {
 }
 func (r *Raft) tick() {
 	if r.State == StateLeader {
+		r.electionElapsed++
+		if r.leadTransferee != None && r.electionElapsed >= r.electionTimeout {
+			r.leadTransferee = None
+		}
 		r.heartbeatElapsed++
 		if r.heartbeatElapsed >= r.heartbeatTimeout {
 			r.heartbeatElapsed = 0
@@ -287,6 +293,12 @@ func (r *Raft) becomeLeader() {
 	for id := range r.Prs {
 		r.Prs[id] = &Progress{Next: r.RaftLog.LastIndex() + 1}
 	}
+	r.PendingConfIndex = 0
+	for _, entry := range r.RaftLog.entries {
+		if entry.EntryType == pb.EntryType_EntryConfChange && entry.Index > r.RaftLog.applied {
+			r.PendingConfIndex = entry.Index
+		}
+	}
 	r.appendProposal([]*pb.Entry{{}})
 }
 func (r *Raft) appendProposal(entries []*pb.Entry) {
@@ -294,6 +306,9 @@ func (r *Raft) appendProposal(entries []*pb.Entry) {
 		entry := *e
 		entry.Term = r.Term
 		entry.Index = r.RaftLog.LastIndex() + 1
+		if entry.EntryType == pb.EntryType_EntryConfChange {
+			r.PendingConfIndex = entry.Index
+		}
 		r.RaftLog.appendEntries(entry)
 	}
 	if pr := r.Prs[r.id]; pr != nil {
@@ -402,8 +417,13 @@ func (r *Raft) Step(m pb.Message) error {
 		if r.State != StateLeader {
 			return ErrProposalDropped
 		}
-		if r.Prs[r.id] == nil {
+		if r.Prs[r.id] == nil || r.leadTransferee != None {
 			return ErrProposalDropped
+		}
+		for _, entry := range m.Entries {
+			if entry.EntryType == pb.EntryType_EntryConfChange && r.PendingConfIndex > r.RaftLog.applied {
+				return ErrProposalDropped
+			}
 		}
 		r.appendProposal(m.Entries)
 		r.broadcastAppend()
@@ -430,6 +450,36 @@ func (r *Raft) Step(m pb.Message) error {
 				r.sendAppend(m.From)
 			}
 		}
+		if !m.Reject && m.From == r.leadTransferee && pr.Match == r.RaftLog.LastIndex() {
+			r.send(pb.Message{MsgType: pb.MessageType_MsgTimeoutNow, To: m.From})
+		}
+	case pb.MessageType_MsgTransferLeader:
+		if r.State != StateLeader {
+			if r.Lead != None {
+				m.To = r.Lead
+				r.send(m)
+			}
+			return nil
+		}
+		if r.Prs[m.From] == nil {
+			return nil
+		}
+		if m.From == r.id {
+			r.leadTransferee = None
+			return nil
+		}
+		if r.leadTransferee == m.From {
+			return nil
+		}
+		r.leadTransferee = m.From
+		r.electionElapsed = 0
+		if r.Prs[m.From].Match == r.RaftLog.LastIndex() {
+			r.send(pb.Message{MsgType: pb.MessageType_MsgTimeoutNow, To: m.From})
+		} else {
+			r.sendAppend(m.From)
+		}
+	case pb.MessageType_MsgTimeoutNow:
+		r.campaign()
 	case pb.MessageType_MsgHeartbeatResponse:
 		if r.State == StateLeader && r.Prs[m.From] != nil && r.Prs[m.From].Match < r.RaftLog.LastIndex() {
 			r.sendAppend(m.From)
@@ -490,7 +540,23 @@ func (r *Raft) handleSnapshot(m pb.Message) {
 	}
 	r.send(pb.Message{MsgType: pb.MessageType_MsgAppendResponse, To: m.From, Index: r.RaftLog.committed})
 }
-func (r *Raft) addNode(id uint64) { // Project 3A.
+func (r *Raft) addNode(id uint64) {
+	r.PendingConfIndex = 0
+	if _, ok := r.Prs[id]; ok {
+		return
+	}
+	r.Prs[id] = &Progress{Next: r.RaftLog.LastIndex() + 1}
+	if id == r.id {
+		r.Prs[id].Match = r.RaftLog.LastIndex()
+	}
 }
-func (r *Raft) removeNode(id uint64) { // Project 3A.
+func (r *Raft) removeNode(id uint64) {
+	r.PendingConfIndex = 0
+	delete(r.Prs, id)
+	if r.leadTransferee == id {
+		r.leadTransferee = None
+	}
+	if r.State == StateLeader && r.maybeCommit() {
+		r.broadcastAppend()
+	}
 }
