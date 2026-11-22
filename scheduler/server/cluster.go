@@ -278,8 +278,41 @@ func (c *RaftCluster) handleStoreHeartbeat(stats *schedulerpb.StoreStats) error 
 
 // processRegionHeartbeat updates the region information.
 func (c *RaftCluster) processRegionHeartbeat(region *core.RegionInfo) error {
-	// Your Code Here (3C).
-
+	c.Lock()
+	defer c.Unlock()
+	origin := c.core.GetRegion(region.GetID())
+	epoch := region.GetRegionEpoch()
+	if origin != nil {
+		previous := origin.GetRegionEpoch()
+		if epoch.GetVersion() < previous.GetVersion() || epoch.GetConfVer() < previous.GetConfVer() {
+			return errors.New("stale region heartbeat")
+		}
+	}
+	overlaps := c.core.GetOverlaps(region)
+	for _, overlap := range overlaps {
+		previous := overlap.GetRegionEpoch()
+		if epoch.GetVersion() < previous.GetVersion() || epoch.GetConfVer() < previous.GetConfVer() {
+			return errors.New("stale overlapping region heartbeat")
+		}
+	}
+	stores := region.GetStoreIds()
+	if origin != nil {
+		for id := range origin.GetStoreIds() {
+			stores[id] = struct{}{}
+		}
+	}
+	removed := c.core.PutRegion(region)
+	for _, old := range removed {
+		for id := range old.GetStoreIds() {
+			stores[id] = struct{}{}
+		}
+	}
+	for id := range stores {
+		c.updateStoreStatusLocked(id)
+	}
+	if c.prepareChecker != nil && (origin == nil || origin.GetLeader().GetId() == 0) && region.GetLeader().GetId() != 0 {
+		c.prepareChecker.collect(region)
+	}
 	return nil
 }
 
