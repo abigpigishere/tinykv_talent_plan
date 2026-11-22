@@ -35,8 +35,10 @@ func (lock *Lock) Info(key []byte) *kvrpcpb.LockInfo {
 }
 
 func (lock *Lock) ToBytes() []byte {
-	buf := append(lock.Primary, byte(lock.Kind))
-	buf = append(buf, make([]byte, 16)...)
+	// Each buffered lock must own its bytes, even when Primary has spare capacity.
+	buf := make([]byte, len(lock.Primary)+17)
+	copy(buf, lock.Primary)
+	buf[len(lock.Primary)] = byte(lock.Kind)
 	binary.BigEndian.PutUint64(buf[len(lock.Primary)+1:], lock.Ts)
 	binary.BigEndian.PutUint64(buf[len(lock.Primary)+9:], lock.Ttl)
 	return buf
@@ -80,9 +82,9 @@ func AllLocksForTxn(txn *MvccTxn) ([]KlPair, error) {
 	iter := txn.Reader.IterCF(engine_util.CfLock)
 	defer iter.Close()
 
-	for ; iter.Valid(); iter.Next() {
+	for iter.Seek(nil); iter.Valid(); iter.Next() {
 		item := iter.Item()
-		val, err := item.Value()
+		val, err := item.ValueCopy(nil)
 		if err != nil {
 			return nil, err
 		}
@@ -91,7 +93,7 @@ func AllLocksForTxn(txn *MvccTxn) ([]KlPair, error) {
 			return nil, err
 		}
 		if lock.Ts == txn.StartTS {
-			result = append(result, KlPair{item.Key(), lock})
+			result = append(result, KlPair{item.KeyCopy(nil), lock})
 		}
 	}
 	return result, nil
